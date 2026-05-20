@@ -6,14 +6,24 @@ use App\Models\Project;
 use App\Models\Student;
 use App\Models\Teacher;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log; 
 
 class ProjectController extends Controller
 {
+    // Variables de conexión directa a tu Cloudinary
+    private $cloudinary_url = "https://api.cloudinary.com/v1_1/dgdzygi4j/image/upload";
+    private $preset = "ml_default"; 
+
     // 1. LISTAR PROYECTOS
     public function index()
     {
-        return response()->json(Project::with(['semester', 'shift', 'students', 'teachers'])->get());
+        try {
+            return response()->json(Project::with(['semester', 'shift', 'students', 'teachers'])->get());
+        } catch (\Throwable $e) {
+            Log::error('Error en Index: ' . $e->getMessage());
+            return response()->json(['error' => $e->getMessage()], 500);
+        }
     }
 
     // 2. GUARDAR PROYECTO
@@ -28,13 +38,31 @@ class ProjectController extends Controller
             'image'       => 'nullable|image|mimes:jpeg,png,jpg,webp|max:10240', 
         ]);
 
-        if ($request->hasFile('image')) {
-            $data['image'] = $request->file('image')->store('projects', 'public');
+        // Si el Frontend envía el archivo de imagen único
+        if ($request->hasFile('image') && $request->file('image')->isValid()) {
+            $file = $request->file('image');
+            
+            // Enviamos el binario directamente a la API de Cloudinary
+            $response = Http::attach(
+                'file', 
+                file_get_contents($file->getRealPath()), 
+                $file->getClientOriginalName()
+            )->post($this->cloudinary_url, [
+                'upload_preset' => $this->preset,
+            ]);
+
+            if ($response->successful()) {
+                // Reemplazamos el archivo por la URL permanente de internet
+                $data['image'] = $response->json()['secure_url'];
+            } else {
+                Log::error('Error En Cloudinary (Store): ' . $response->body());
+                return response()->json(['error' => 'No se pudo subir la imagen a la nube'], 400);
+            }
         }
 
         $project = Project::create($data);
 
-        // Sincronizar relaciones (Alumnos y Profesores)
+        // Sincronizar relaciones intactas (Alumnos y Profesores)
         $this->syncRelations($project, $request);
 
         return response()->json($project->load(['semester', 'shift', 'students', 'teachers']), 201);
@@ -58,12 +86,26 @@ class ProjectController extends Controller
             'image'       => 'nullable|image|mimes:jpeg,png,jpg,webp|max:10240',
         ]);
 
-        if ($request->hasFile('image')) {
-            // Eliminar imagen anterior si existe
-            if ($project->image) {
-                Storage::disk('public')->delete($project->image);
+        if ($request->hasFile('image') && $request->file('image')->isValid()) {
+            $file = $request->file('image');
+
+            $response = Http::attach(
+                'file', 
+                file_get_contents($file->getRealPath()), 
+                $file->getClientOriginalName()
+            )->post($this->cloudinary_url, [
+                'upload_preset' => $this->preset,
+            ]);
+
+            if ($response->successful()) {
+                $data['image'] = $response->json()['secure_url'];
+            } else {
+                Log::error('Error En Cloudinary (Update): ' . $response->body());
+                return response()->json(['error' => 'No se pudo actualizar la imagen en la nube'], 400);
             }
-            $data['image'] = $request->file('image')->store('projects', 'public');
+        } else {
+            // Si el usuario no edita la foto, evitamos que se altere la URL actual
+            unset($data['image']);
         }
 
         $project->update($data);
@@ -79,14 +121,12 @@ class ProjectController extends Controller
     // 5. ELIMINAR PROYECTO
     public function destroy(Project $project)
     {
-        if ($project->image) {
-            Storage::disk('public')->delete($project->image);
-        }
+        // Ya no eliminamos localmente, el registro se borra directo de la BD
         $project->delete();
         return response()->json(['message' => 'Proyecto eliminado'], 200);
     }
 
-    // FUNCIÓN PRIVADA PARA PROCESAR NOMBRES NUEVOS O IDS EXISTENTES
+    // TU LÓGICA DE RELACIONES TOTALMENTE INTACTA Y FUNCIONAL
     private function syncRelations($project, $request)
     {
         // --- PROCESAR ESTUDIANTES ---
